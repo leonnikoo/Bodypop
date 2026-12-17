@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Silhouette Textures</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#000;color:#f2f2f2;font:14px/1.45 Inter,system-ui,sans-serif;overflow:hidden}
+  canvas#out{position:fixed;inset:0;width:100%;height:100%;display:block}
+  video{display:none}
+
+  #start{position:fixed;inset:0;display:grid;place-items:center;background:#0b0b0b;z-index:5}
+  #start .box{max-width:440px;padding:24px;text-align:center}
+  #start h1{font-size:34px;line-height:1.05;margin:0 0 12px;font-weight:600}
+  #start p{color:#aaa;margin:0 0 22px}
+  button,.btn{font:inherit;font-weight:600;background:#fff;color:#000;border:0;border-radius:999px;padding:12px 22px;min-height:44px;cursor:pointer}
+  button:focus-visible,.btn:focus-within{outline:2px solid #7cf;outline-offset:2px}
+  #status{margin-top:14px;color:#888;min-height:1.4em}
+
+  #panel{position:fixed;left:16px;bottom:16px;z-index:4;width:min(300px,calc(100vw - 32px));background:rgba(20,20,20,.82);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:14px 16px;display:none}
+  #panel.on{display:block}
+  #panel.hidden{display:none}
+  #panel h2{font-size:13px;margin:0 0 10px;font-weight:600;color:#ccc}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:8px 0}
+  .row label{color:#bbb}
+  input[type=range]{width:140px;accent-color:#fff}
+  select{font:inherit;background:#222;color:#eee;border:1px solid #444;border-radius:8px;padding:6px 8px}
+  .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .btns button,.btns .btn{padding:8px 14px;min-height:36px;font-size:13px;background:#eee}
+  .btn input{display:none}
+  .hint{color:#777;font-size:12px;margin-top:10px}
+  #drop{position:fixed;inset:0;border:3px dashed #fff;display:none;place-items:center;font-size:22px;background:rgba(0,0,0,.6);z-index:6}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="out"></canvas>
+
+<div id="start">
+  <div class="box">
+    <h1>Silhouette textures</h1>
+    <p>Stand in front of the camera. Your silhouette is filled with cycling image textures. Nothing leaves this computer.</p>
+    <button id="go">Start camera</button>
+    <div id="status"></div>
+  </div>
+</div>
+
+<div id="panel">
+  <h2>Controls · press H to hide</h2>
+  <div class="row"><label for="cycle">Change every</label><span><input id="cycle" type="range" min="1" max="15" value="4"> <span id="cycleV">4s</span></span></div>
+  <div class="row"><label for="fade">Crossfade</label><input id="fade" type="range" min="0" max="3" step="0.1" value="1"></div>
+  <div class="row"><label for="soft">Edge softness</label><input id="soft" type="range" min="0" max="20" value="4"></div>
+  <div class="row"><label for="smooth">Stability</label><input id="smooth" type="range" min="0" max="0.9" step="0.05" value="0.5"></div>
+  <div class="row"><label for="drift">Texture drift</label><input id="drift" type="range" min="0" max="1" step="0.05" value="0.4"></div>
+  <div class="row"><label for="bg">Background</label>
+    <span><select id="bg"><option value="colour" selected>Colour</option><option value="black">Black</option><option value="white">White</option><option value="cam">Dimmed camera</option></select>
+    <input id="bgc" type="color" value="#ff85ff" aria-label="Background colour" style="width:36px;height:30px;border:0;background:none;padding:0;vertical-align:middle;cursor:pointer"></span></div>
+  <div class="row"><label><input id="mirror" type="checkbox" checked> Mirror</label><label><input id="invert" type="checkbox"> Invert mask</label></div>
+  <div class="btns">
+    <label class="btn">Add images<input id="files" type="file" accept="image/*" multiple></label>
+    <button id="reset">Placeholders</button>
+    <button id="fs">Fullscreen</button>
+  </div>
+  <div class="hint" id="count"></div>
+</div>
+<div id="drop">Drop images to use as textures</div>
+
+<script type="module">
+import { FilesetResolver, ImageSegmenter } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite";
+
+const $ = id => document.getElementById(id);
+const video = $("cam"), out = $("out"), ctx = out.getContext("2d");
+const maskCv = document.createElement("canvas"), mctx = maskCv.getContext("2d");
+let seg, maskImg, smoothBuf, lastVideoTime = -1;
+
+// ---------- placeholder textures (swap for the client's images) ----------
+function makePlaceholders(){
+  const S = 1024, list = [];
+  const mk = draw => { const c = document.createElement("canvas"); c.width = c.height = S; draw(c.getContext("2d")); list.push(c); };
+  mk(g => { // warm blobs
+    g.fillStyle = "#ff5a36"; g.fillRect(0,0,S,S);
+    [["#ffd23f",300,300,420],["#ee4266",760,620,460],["#540d6e",300,880,380]].forEach(([c,x,y,r])=>{
+      const gr = g.createRadialGradient(x,y,0,x,y,r); gr.addColorStop(0,c); gr.addColorStop(1,c+"00"); g.fillStyle = gr; g.fillRect(0,0,S,S); });
+  });
+  mk(g => { // stripes
+    g.fillStyle = "#0b3d91"; g.fillRect(0,0,S,S); g.fillStyle = "#7ee8fa";
+    g.translate(S/2,S/2); g.rotate(-Math.PI/5); for(let i=-S;i<S;i+=64) g.fillRect(i,-S,28,S*2);
+  });
+  mk(g => { // halftone dots
+    g.fillStyle = "#111"; g.fillRect(0,0,S,S);
+    for(let y=0;y<S;y+=32) for(let x=0;x<S;x+=32){ const r = 3 + 11*(0.5+0.5*Math.sin(x/120)*Math.cos(y/90));
+      g.fillStyle = `hsl(${(x+y)/6+100},90%,60%)`; g.beginPath(); g.arc(x+16,y+16,r,0,7); g.fill(); }
+  });
+  mk(g => { // rings
+    for(let r=S;r>0;r-=40){ g.fillStyle = (r/40)%2 ? "#f4f1de" : "#e07a5f"; g.beginPath(); g.arc(S*0.4,S*0.45,r,0,7); g.fill(); }
+  });
+  return list;
+}
+let textures = makePlaceholders();
+const showCount = () => $("count").textContent = textures.length + (textures[0] instanceof HTMLCanvasElement ? " placeholder textures — add the client's images" : " images loaded");
+showCount();
+
+function loadFiles(files){
+  const imgs = [...files].filter(f => f.type.startsWith("image/")).map(f => new Promise(res => {
+    const im = new Image(); im.onload = () => res(im); im.onerror = () => res(null); im.src = URL.createObjectURL(f);
+  }));
+  Promise.all(imgs).then(list => { list = list.filter(Boolean); if(list.length){ textures = list; idx = 0; tStart = performance.now(); showCount(); } });
+}
+$("files").onchange = e => loadFiles(e.target.files);
+$("reset").onclick = () => { textures = makePlaceholders(); idx = 0; showCount(); };
+addEventListener("dragover", e => { e.preventDefault(); $("drop").style.display = "grid"; });
+addEventListener("dragleave", e => { if(e.target === $("drop")) $("drop").style.display = "none"; });
+addEventListener("drop", e => { e.preventDefault(); $("drop").style.display = "none"; loadFiles(e.dataTransfer.files); });
+
+// ---------- controls ----------
+const val = id => parseFloat($(id).value);
+$("bgc").oninput = () => $("bg").value = "colour";
+$("cycle").oninput = () => $("cycleV").textContent = $("cycle").value + "s";
+$("fs").onclick = () => { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(()=>{}); };
+addEventListener("keydown", e => { if(e.key === "h" || e.key === "H") $("panel").classList.toggle("hidden"); if(e.key === "f" || e.key === "F") $("fs").click(); });
+
+// ---------- start ----------
+$("go").onclick = async () => {
+  const status = $("status"); $("go").disabled = true;
+  try {
+    status.textContent = "Asking for camera…";
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" }, audio: false });
+    await video.play();
+    status.textContent = "Loading segmentation model…";
+    const fileset = await FilesetResolver.forVisionTasks(WASM);
+    const opts = d => ({ baseOptions: { modelAssetPath: MODEL, delegate: d }, runningMode: "VIDEO", outputCategoryMask: false, outputConfidenceMasks: true });
+    try { seg = await ImageSegmenter.createFromOptions(fileset, opts("GPU")); }
+    catch { seg = await ImageSegmenter.createFromOptions(fileset, opts("CPU")); }
+    $("start").style.display = "none"; $("panel").classList.add("on");
+    tStart = performance.now(); requestAnimationFrame(loop);
+  } catch (err) {
+    status.textContent = "Couldn't start: " + (err.message || err) + ". Open this file in Chrome and allow camera access.";
+    $("go").disabled = false;
+  }
+};
+
+// ---------- mask ----------
+function updateMask(m){
+  const w = m.width, h = m.height, data = m.getAsFloat32Array();
+  if(maskCv.width !== w || maskCv.height !== h || !maskImg){
+    maskCv.width = w; maskCv.height = h; maskImg = mctx.createImageData(w, h); smoothBuf = new Float32Array(w*h);
+    for(let i=0;i<w*h;i++){ maskImg.data[i*4]=maskImg.data[i*4+1]=maskImg.data[i*4+2]=255; }
+  }
+  const k = val("smooth"), inv = $("invert").checked, px = maskImg.data;
+  for(let i=0;i<data.length;i++){
+    const v = inv ? 1 - data[i] : data[i];
+    smoothBuf[i] = smoothBuf[i]*k + v*(1-k);
+    px[i*4+3] = smoothBuf[i]*255;
+  }
+  mctx.putImageData(maskImg, 0, 0);
+}
+
+// ---------- drawing ----------
+let idx = 0, tStart = 0;
+function coverRect(sw, sh, W, H){ const s = Math.max(W/sw, H/sh); return [ (W-sw*s)/2, (H-sh*s)/2, sw*s, sh*s ]; }
+
+function drawTexture(tex, alpha, W, H, t){
+  const d = val("drift"), z = 1 + 0.15*d;
+  const [x,y,w,h] = coverRect(tex.width, tex.height, W, H);
+  const dx = Math.sin(t*0.00021)*W*0.05*d, dy = Math.cos(t*0.00017)*H*0.05*d;
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(tex, x - w*(z-1)/2 + dx, y - h*(z-1)/2 + dy, w*z, h*z);
+  ctx.globalAlpha = 1;
+}
+
+function withVideoTransform(W, fn){
+  ctx.save(); if($("mirror").checked){ ctx.translate(W,0); ctx.scale(-1,1); } fn(); ctx.restore();
+}
+
+function loop(now){
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const W = Math.round(innerWidth*dpr), H = Math.round(innerHeight*dpr);
+  if(out.width !== W || out.height !== H){ out.width = W; out.height = H; }
+
+  if(video.readyState >= 2 && video.currentTime !== lastVideoTime){
+    lastVideoTime = video.currentTime;
+    seg.segmentForVideo(video, now, res => { const ms = res.confidenceMasks; if(ms && ms.length) updateMask(ms[ms.length > 1 ? 1 : 0]); });
+  }
+
+  // which textures are showing
+  const period = val("cycle")*1000, fade = val("fade")*1000;
+  let el = now - tStart;
+  if(el > period){ idx = (idx + 1) % textures.length; tStart = now; el = 0; }
+  const next = textures[(idx + 1) % textures.length];
+  const fadeT = fade > 0 ? Math.max(0, (el - (period - fade)) / fade) : 0;
+
+  ctx.globalCompositeOperation = "source-over";
+  ctx.clearRect(0,0,W,H);
+  drawTexture(textures[idx], 1, W, H, now);
+  if(fadeT > 0 && textures.length > 1) drawTexture(next, fadeT, W, H, now);
+
+  const vr = coverRect(video.videoWidth || 16, video.videoHeight || 9, W, H);
+  if(maskImg){
+    ctx.globalCompositeOperation = "destination-in";
+    ctx.filter = `blur(${val("soft")*dpr}px)`;
+    ctx.imageSmoothingEnabled = true;
+    withVideoTransform(W, () => ctx.drawImage(maskCv, ...vr));
+    ctx.filter = "none";
+  }
+
+  // background goes behind the silhouette
+  ctx.globalCompositeOperation = "destination-over";
+  const bg = $("bg").value;
+  if(bg === "cam"){
+    ctx.fillStyle = "rgba(0,0,0,.65)"; ctx.fillRect(0,0,W,H);
+    withVideoTransform(W, () => ctx.drawImage(video, ...vr));
+  } else { ctx.fillStyle = bg === "white" ? "#fff" : bg === "black" ? "#000" : $("bgc").value; ctx.fillRect(0,0,W,H); }
+  ctx.globalCompositeOperation = "source-over";
+
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
